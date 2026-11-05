@@ -315,3 +315,143 @@ def test_osv_vuln_withdrawn(monkeypatch):
     assert logger.debug.calls == [
         pretend.call("OSV vuln entry 'fakeid' marked as withdrawn at some-datetime")
     ]
+
+
+def _query_with_payload(monkeypatch, payload):
+    response = pretend.stub(raise_for_status=lambda: None, json=lambda: payload)
+    post = pretend.call_recorder(lambda *a, **kw: response)
+
+    osv = service.OsvService()
+    monkeypatch.setattr(osv.session, "post", post)
+
+    dep = service.ResolvedDependency("foo", Version("1.0.0"))
+    return dict(osv.query_all(iter([dep])))[dep]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"vulns": "not-a-list"}, id="vulns-not-a-list"),
+        pytest.param({"vulns": ["not-an-object"]}, id="entry-not-an-object"),
+        pytest.param({"vulns": [{"summary": "no id"}]}, id="missing-id"),
+        pytest.param({"vulns": [{"id": None, "summary": "null id"}]}, id="null-id"),
+        pytest.param({"vulns": [{"id": 7, "summary": "int id"}]}, id="int-id"),
+    ],
+)
+def test_osv_malformed_entries_are_skipped(monkeypatch, payload):
+    # OSV data is remote input; a malformed record must never crash the audit.
+    logger = pretend.stub(warning=pretend.call_recorder(lambda s: None))
+    monkeypatch.setattr(service.osv, "logger", logger)
+
+    assert _query_with_payload(monkeypatch, payload) == []
+
+
+@pytest.mark.parametrize(
+    "affected",
+    [
+        pytest.param(["not-an-object"], id="affected-entry-not-an-object"),
+        pytest.param([{"ranges": []}], id="package-missing"),
+        pytest.param([{"package": "not-an-object", "ranges": []}], id="package-not-an-object"),
+    ],
+)
+def test_osv_malformed_affected_yields_no_fix_versions(monkeypatch, affected):
+    payload = {
+        "vulns": [
+            {
+                "id": "fakeid",
+                "summary": "fakesummary",
+                "affected": affected,
+            }
+        ]
+    }
+
+    vulns = _query_with_payload(monkeypatch, payload)
+
+    # The vulnerability is still reported, but without a fix version.
+    assert len(vulns) == 1
+    assert vulns[0].fix_versions == []
+
+
+def test_osv_affected_not_a_list_skips_the_entry(monkeypatch):
+    # A structurally wrong "affected" makes the entry untrustworthy, so the
+    # whole record is dropped rather than reported with no fix versions.
+    logger = pretend.stub(warning=pretend.call_recorder(lambda s: None))
+    monkeypatch.setattr(service.osv, "logger", logger)
+
+    payload = {"vulns": [{"id": "fakeid", "summary": "s", "affected": "not-a-list"}]}
+
+    assert _query_with_payload(monkeypatch, payload) == []
+    assert logger.warning.calls == [
+        pretend.call("OSV vuln entry 'fakeid' has a non-list 'affected' value")
+    ]
+
+
+def test_osv_non_pep440_fix_version_is_skipped(monkeypatch):
+    logger = pretend.stub(warning=pretend.call_recorder(lambda s: None))
+    monkeypatch.setattr(service.osv, "logger", logger)
+
+    payload = {
+        "vulns": [
+            {
+                "id": "fakeid",
+                "summary": "fakesummary",
+                "affected": [
+                    {
+                        "package": {"name": "foo", "ecosystem": "PyPI"},
+                        "ranges": [
+                            {
+                                "type": "ECOSYSTEM",
+                                "events": [{"fixed": ">=1.2.0"}, {"fixed": "1.3.0"}],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+    vulns = _query_with_payload(monkeypatch, payload)
+
+    # The valid one survives; the range expression is dropped, not fatal.
+    assert len(vulns) == 1
+    assert vulns[0].fix_versions == [Version("1.3.0")]
+    assert logger.warning.calls == [
+        pretend.call("OSV vuln entry 'fakeid' has a non-PEP 440 fix version: '>=1.2.0'")
+    ]
+
+
+@pytest.mark.parametrize(
+    "aliases,expected",
+    [
+        pytest.param("CVE-2024-1", set(), id="aliases-is-a-string"),
+        pytest.param([None, "CVE-2024-1", 3], {"CVE-2024-1"}, id="mixed-aliases"),
+        pytest.param({"CVE-2024-1": True}, set(), id="aliases-is-a-dict"),
+    ],
+)
+def test_osv_non_string_aliases_are_dropped(monkeypatch, aliases, expected):
+    payload = {
+        "vulns": [
+            {
+                "id": "fakeid",
+                "summary": "fakesummary",
+                "aliases": aliases,
+                "affected": [
+                    {
+                        "package": {"name": "foo", "ecosystem": "PyPI"},
+                        "ranges": [{"type": "ECOSYSTEM", "events": [{"fixed": "1.2.0"}]}],
+                    }
+                ],
+            }
+        ]
+    }
+
+    vulns = _query_with_payload(monkeypatch, payload)
+
+    assert len(vulns) == 1
+    # CVE aliases take priority as the primary id, so "fakeid" becomes an alias.
+    if expected:
+        assert vulns[0].id == "CVE-2024-1"
+        assert vulns[0].aliases == {"fakeid"}
+    else:
+        assert vulns[0].id == "fakeid"
+        assert vulns[0].aliases == set()

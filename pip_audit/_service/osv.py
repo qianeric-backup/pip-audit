@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import requests
+from packaging.version import InvalidVersion
 from packaging.version import Version
 
 from pip_audit._cache import caching_session
@@ -23,6 +24,13 @@ from pip_audit._service.interface import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _string_aliases(value: Any) -> list[str]:
+    """Return the string entries of an ``aliases`` value, ignoring anything else."""
+    if not isinstance(value, list):
+        return []
+    return [alias for alias in value if isinstance(alias, str) and alias]
 
 
 class OsvService(VulnerabilityService):
@@ -87,8 +95,19 @@ class OsvService(VulnerabilityService):
         if not response_json:
             return spec, results
 
+        vulns = response_json.get("vulns")
+        if not isinstance(vulns, list):
+            logger.warning("OSV response has no 'vulns' list")
+            return spec, results
+
         vuln: dict[str, Any]
-        for vuln in response_json["vulns"]:
+        for vuln in vulns:
+            # Records come from a remote service, so every field is treated as
+            # untrusted: a malformed entry is skipped, never fatal.
+            if not isinstance(vuln, dict):
+                logger.warning("Skipping OSV vuln entry that is not an object")
+                continue
+
             # Sanity check: only the v1 schema is specified at the moment,
             # and the code below probably won't work with future incompatible
             # schemas without additional changes.
@@ -98,7 +117,10 @@ class OsvService(VulnerabilityService):
                 logger.warning(f"Unsupported OSV schema version: {schema_version}")
                 continue
 
-            id = vuln["id"]
+            id = vuln.get("id")
+            if not isinstance(id, str) or not id:
+                logger.warning("Skipping OSV vuln entry without a valid 'id'")
+                continue
 
             # If the vulnerability has been withdrawn, we skip it entirely.
             withdrawn_at = vuln.get("withdrawn")
@@ -126,32 +148,64 @@ class OsvService(VulnerabilityService):
             if affecteds is None:
                 logger.warning(f"OSV vuln entry '{id}' is missing 'affected' list")
                 continue
+            if not isinstance(affecteds, list):
+                logger.warning(f"OSV vuln entry '{id}' has a non-list 'affected' value")
+                continue
 
             fix_versions: list[Version] = []
             for affected in affecteds:
-                pkg = affected["package"]
+                if not isinstance(affected, dict):
+                    logger.warning(
+                        f"OSV vuln entry '{id}' has an 'affected' entry that is not an object"
+                    )
+                    continue
+
+                pkg = affected.get("package")
+                if not isinstance(pkg, dict):
+                    logger.warning(
+                        f"OSV vuln entry '{id}' has an 'affected' entry without 'package'"
+                    )
+                    continue
+
                 # We only care about PyPI versions
-                if pkg["name"] == spec.canonical_name and pkg["ecosystem"] == "PyPI":
-                    for ranges in affected.get("ranges", []):
-                        if ranges["type"] == "ECOSYSTEM":
-                            # Filter out non-fix versions
-                            fix_version_strs = [
-                                version["fixed"]
-                                for version in ranges["events"]
-                                if "fixed" in version
-                            ]
-                            # Convert them to version objects
-                            fix_versions = [
-                                Version(version_str) for version_str in fix_version_strs
-                            ]
-                            break
+                if pkg.get("name") == spec.canonical_name and pkg.get("ecosystem") == "PyPI":
+                    ranges_list = affected.get("ranges")
+                    if not isinstance(ranges_list, list):
+                        continue
+
+                    for ranges in ranges_list:
+                        if not isinstance(ranges, dict) or ranges.get("type") != "ECOSYSTEM":
+                            continue
+
+                        events = ranges.get("events")
+                        if not isinstance(events, list):
+                            continue
+
+                        # Filter out non-fix versions
+                        fix_version_strs = [
+                            version["fixed"]
+                            for version in events
+                            if isinstance(version, dict) and "fixed" in version
+                        ]
+
+                        # Convert them to version objects
+                        fix_versions = []
+                        for version_str in fix_version_strs:
+                            try:
+                                fix_versions.append(Version(version_str))
+                            except InvalidVersion:
+                                logger.warning(
+                                    f"OSV vuln entry '{id}' has a non-PEP 440 fix "
+                                    f"version: {version_str!r}"
+                                )
+                        break
 
             # The ranges aren't guaranteed to come in chronological order
             fix_versions.sort()
 
             results.append(
                 VulnerabilityResult.create(
-                    ids=[id, *vuln.get("aliases", [])],
+                    ids=[id, *_string_aliases(vuln.get("aliases"))],
                     description=description,
                     fix_versions=fix_versions,
                     published=self._parse_rfc3339(vuln.get("published")),

@@ -10,6 +10,12 @@ All versions prior to 0.0.9 are untracked.
 
 ### Fixed
 
+* Malformed OSV records no longer crash the audit. Missing or non-string `id`
+  values, non-object `affected` entries, missing `package` objects, and fix
+  versions that are not PEP 440 are now skipped with a warning instead of
+  raising `KeyError`, `AttributeError`, `TypeError` or `InvalidVersion`
+  ([#1039](https://github.com/pypa/pip-audit/issues/1039))
+
 * Editable requirements skipped with `--skip-editable` no longer require a hash
   when auditing hashed requirements files
   ([#1024](https://github.com/pypa/pip-audit/issues/1024))
